@@ -4397,6 +4397,7 @@ dependencies = [
  "dbus-secret-service",
  "hmac 0.12.1",
  "keyring",
+ "libc",
  "num-bigint",
  "pbkdf2",
  "quince-auth",

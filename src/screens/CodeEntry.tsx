@@ -96,8 +96,52 @@ export function CodeEntry({
     }
   }
 
-  // An account that signs in with a security key gets no code: Apple asks for the key. Said
-  // plainly, rather than a code screen waiting for something that never comes.
+  // An account that signs in with a security key gets no code: Apple asks for the key. Where
+  // this build can ask a key, it does, once the person says the key is in (issue #591).
+  if (options?.securityKey && options.securityKeySupported) {
+    return (
+      <div className="sheet enter-sheet" aria-busy={verifying}>
+        <Mark className="mark" />
+        <h1>{t("codeEntry.securityKeyUseTitle")}</h1>
+        <p className="lede">{t("codeEntry.securityKeyUseLede")}</p>
+        <button
+          className="primary"
+          type="button"
+          disabled={busy}
+          onClick={() =>
+            void run(async () => {
+              setVerifying(true);
+              await api.signInWithSecurityKey().finally(() => setVerifying(false));
+              onVerified();
+            }, "")
+          }
+        >
+          {t("codeEntry.securityKeyContinue")}
+        </button>
+        <div className="sheet-status">
+          {verifying ? (
+            <StatusLine tone="pending">{t("codeEntry.securityKeyWaiting")}</StatusLine>
+          ) : error ? (
+            <StatusLine tone="error">{error}</StatusLine>
+          ) : null}
+        </div>
+        {verifying && (
+          // The wait for a touch given up: the key is told to stop, as it is on a Mac.
+          <button className="link" type="button" onClick={() => void api.cancelSecurityKey()}>
+            {t("common.cancel")}
+          </button>
+        )}
+        <div className="sheet-foot">
+          <p className="assurance">{t("codeEntry.staySignedInAssurance")}</p>
+          <button className="link" type="button" onClick={onCancel} disabled={verifying}>
+            {t("codeEntry.useDifferentAccount")}
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Where it can't, said plainly, rather than a code screen waiting for something that never comes.
   if (options?.securityKey) {
     return (
       <div className="sheet enter-sheet">
