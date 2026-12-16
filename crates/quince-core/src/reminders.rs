@@ -539,11 +539,8 @@ impl Library {
     /// A list deleted (Apple has taken the delete): the list gone from the library with every
     /// reminder in it, done ones included, so no count or smart list shows them meanwhile.
     pub fn forget_reminder_list(&mut self, list_guid: &str) -> Result<()> {
-        let guids: Vec<String> = self
-            .reminders_in(list_guid, true)?
-            .into_iter()
-            .map(|r| r.guid)
-            .collect();
+        // Every one, not the first thousand a view reads.
+        let guids = self.reminder_guids_in(list_guid)?;
         self.forget_reminders(&guids, &[list_guid.to_string()])
     }
 
@@ -1241,6 +1238,16 @@ impl Library {
             .into_iter()
             .map(|(r, _)| r)
             .collect())
+    }
+
+    /// Every reminder the library holds in a list, done or not, subtasks too: what deleting the
+    /// list takes with it (`delete_list_cloudkit`).
+    pub fn reminder_guids_in(&self, list_guid: &str) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT guid FROM reminders WHERE list_guid = ?1")?;
+        let rows = stmt.query_map(params![list_guid], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     pub fn reminders_in(&self, list_guid: &str, include_done: bool) -> Result<Vec<Reminder>> {
