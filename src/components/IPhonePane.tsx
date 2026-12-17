@@ -10,7 +10,7 @@
 import { useEffect, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { BatteryMedium, Smartphone } from "lucide-react";
-import { messageOf, phoneApi, type PhoneView } from "../lib/ipc";
+import { messageOf, phoneApi, type PhoneApp, type PhoneView } from "../lib/ipc";
 import { useI18n, type Key } from "../lib/i18n";
 import { toast } from "./Toast";
 import { copyText } from "../lib/clipboard";
@@ -20,6 +20,7 @@ export function IPhonePane() {
   const { t } = useI18n();
   const [view, setView] = useState<PhoneView | null>(null);
   const [busy, setBusy] = useState(false);
+  const [apps, setApps] = useState<PhoneApp[]>([]);
 
   useEffect(() => {
     let live = true;
@@ -31,9 +32,18 @@ export function IPhonePane() {
       "quince://phone",
       (e) => live && setView(e.payload),
     );
+    // A new iPhone app's first notification lists it.
+    const loadApps = () =>
+      void phoneApi.apps().then(
+        (a) => live && setApps(a),
+        () => {},
+      );
+    loadApps();
+    const offApps = listen("quince://phone-apps", loadApps);
     return () => {
       live = false;
       void off.then((f) => f());
+      void offApps.then((f) => f());
     };
   }, []);
 
@@ -67,6 +77,22 @@ export function IPhonePane() {
       toast({ message: messageOf(e), tone: "error" });
     }
     setBusy(false);
+  };
+  const toggleInbox = async () => {
+    setBusy(true);
+    try {
+      setView(await phoneApi.setInbox(!view.inbox));
+    } catch (e) {
+      toast({ message: messageOf(e), tone: "error" });
+    }
+    setBusy(false);
+  };
+  const allowApp = async (a: PhoneApp) => {
+    try {
+      setApps(await phoneApi.setAppAllowed(a.id, !a.allowed));
+    } catch (e) {
+      toast({ message: messageOf(e), tone: "error" });
+    }
   };
   const status = view.status;
   // Windows pairs in its own Bluetooth settings (opened by Pair), not by this computer finding the iPhone.
@@ -165,6 +191,40 @@ export function IPhonePane() {
             )}
           </section>
         )}
+        {view.enabled && (
+          <section className="phone-apps" aria-label={t("phone.apps.title")}>
+            <span className="settings-hint">{t("phone.apps.title")}</span>
+            <div className="settings-group">
+              {apps.length === 0 ? (
+                <div className="settings-row">
+                  <span className="settings-label settings-hint">{t("phone.apps.none")}</span>
+                </div>
+              ) : (
+                apps.map((a) => (
+                  <div className="settings-row phone-app" key={a.id}>
+                    {a.icon ? (
+                      <img className="phone-app-icon" src={a.icon} alt="" />
+                    ) : (
+                      <span className="phone-app-icon is-blank" aria-hidden="true">
+                        <Smartphone size={13} strokeWidth={1.75} />
+                      </span>
+                    )}
+                    <span className="settings-label">{a.name}</span>
+                    <button
+                      className="switch"
+                      role="switch"
+                      aria-checked={a.allowed}
+                      aria-label={a.name}
+                      onClick={() => void allowApp(a)}
+                    >
+                      <span className="switch-knob" />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        )}
         <div className="settings-group">
           <div className="settings-row">
             <span className="settings-label settings-stack">
@@ -194,6 +254,32 @@ export function IPhonePane() {
             {!view.clipboardSends && (
               <span className="settings-hint">{t("phone.clipboard.receiveOnly")}</span>
             )}
+          </section>
+        )}
+        <div className="settings-group">
+          <div className="settings-row">
+            <span className="settings-label settings-stack">
+              {t("phone.inbox.title")}
+              <span className="settings-hint">{t("phone.inbox.hint")}</span>
+            </span>
+            <button
+              className="switch"
+              role="switch"
+              aria-checked={view.inbox}
+              aria-label={t("phone.inbox.title")}
+              disabled={busy}
+              onClick={() => void toggleInbox()}
+            >
+              <span className="switch-knob" />
+            </button>
+          </div>
+        </div>
+        {view.inbox && (
+          <section className="phone-steps" aria-label={t("phone.inbox.title")}>
+            <ol>
+              <li>{t("phone.inbox.stepSave", { folder: view.inboxFolder })}</li>
+              <li>{t("phone.inbox.stepArrive")}</li>
+            </ol>
           </section>
         )}
       </div>

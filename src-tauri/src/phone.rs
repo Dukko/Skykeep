@@ -36,6 +36,10 @@ pub struct PhoneView {
     /// This computer can see what is copied on it with no window focused: copies go to the
     /// iPhone. Without it (GNOME), only the iPhone's copies come here.
     pub clipboard_sends: bool,
+    /// Files from the iPhone through iCloud Drive (phone_inbox.rs) are taken.
+    pub inbox: bool,
+    /// The folder in iCloud Drive they are saved into on the iPhone: "To <this computer>".
+    pub inbox_folder: String,
 }
 
 /// A press on an iPhone notification's button, handed over on a command line (Windows: a toast's
@@ -137,6 +141,8 @@ mod imp {
         v.snap = std::env::var_os("SNAP_NAME").is_some();
         v.clipboard = crate::phone_clipboard::is_on();
         v.clipboard_sends = crate::phone_clipboard::watchable();
+        v.inbox = crate::phone_inbox::is_on();
+        v.inbox_folder = crate::phone_inbox::folder_name();
         v
     }
 
@@ -205,6 +211,10 @@ mod imp {
                         tokio::join!(icon, face);
                     });
                     let _ = tokio::time::timeout(ICON_WAIT, fetch).await;
+                    // Turned off in Settings › iPhone; a new app is listed there, icon and all.
+                    if !super::let_through(&events_app, &n.app_id, n.app_name.as_deref()).await {
+                        continue;
+                    }
                 }
                 on_event(&events_app, e);
             }
@@ -759,6 +769,159 @@ pub async fn phone_clipboard_set_enabled(
     }
     let _ = app.emit("quince://phone", phone_view());
     Ok(phone_view())
+}
+
+/// Files from the iPhone through iCloud Drive, on or off, kept across restarts. Needs no
+/// Bluetooth either.
+#[tauri::command]
+pub async fn phone_inbox_set_enabled(
+    on: bool,
+    app: AppHandle,
+    data: State<'_, Data>,
+) -> Result<PhoneView, String> {
+    {
+        let mut l = data.0.lock().await;
+        #[cfg(any(target_os = "linux", windows))]
+        let key = crate::phone_inbox::ENABLED;
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let key = "settings.phone.inbox";
+        l.set_state(key, if on { "1" } else { "0" })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        if on {
+            crate::phone_inbox::start(&app);
+        } else {
+            crate::phone_inbox::stop();
+        }
+    }
+    let _ = app.emit("quince://phone", phone_view());
+    Ok(phone_view())
+}
+
+/// Each iPhone app that has notified here, by its bundle ID: its name, and whether it may
+/// notify here (Settings › iPhone, as a Mac's Notifications settings list the iPhone's apps).
+const APPS: &str = "phone.apps";
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Seen {
+    name: String,
+    allowed: bool,
+}
+
+type SeenApps = std::collections::BTreeMap<String, Seen>;
+
+async fn seen_apps(data: &Data) -> SeenApps {
+    edit_apps(data, |_| false).await
+}
+
+/// The apps kept, changed by `edit` under one hold of the library, so a switch pressed while a
+/// new app arrives is never lost; stored when `edit` says it changed them.
+async fn edit_apps(data: &Data, edit: impl FnOnce(&mut SeenApps) -> bool) -> SeenApps {
+    let mut l = data.0.lock().await;
+    let mut apps: SeenApps = l
+        .state(APPS)
+        .ok()
+        .flatten()
+        .and_then(|k| serde_json::from_str(&k).ok())
+        .unwrap_or_default();
+    if edit(&mut apps) {
+        if let Ok(json) = serde_json::to_string(&apps) {
+            let _ = l.set_state(APPS, &json);
+        }
+    }
+    apps
+}
+
+/// Whether an app's notification is shown here: every app may until turned off. An app seen
+/// for the first time (or newly named) is kept, and Settings told.
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+async fn let_through(app: &AppHandle, app_id: &str, name: Option<&str>) -> bool {
+    let data = tauri::Manager::state::<Data>(app);
+    let name = name.filter(|n| !n.is_empty()).unwrap_or(app_id);
+    let mut new = false;
+    let apps = edit_apps(&data, |apps| {
+        let seen = apps.entry(app_id.to_string()).or_insert_with(|| {
+            new = true;
+            Seen {
+                name: name.to_string(),
+                allowed: true,
+            }
+        });
+        if seen.name != name {
+            seen.name = name.to_string();
+            new = true;
+        }
+        new
+    })
+    .await;
+    if new {
+        let _ = app.emit("quince://phone-apps", ());
+    }
+    apps.get(app_id).is_none_or(|s| s.allowed)
+}
+
+/// An iPhone app as Settings lists it, its icon as a picture the window shows.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneApp {
+    id: String,
+    name: String,
+    allowed: bool,
+    icon: Option<String>,
+}
+
+async fn listed(app: &AppHandle, data: &Data) -> Vec<PhoneApp> {
+    let mut list: Vec<PhoneApp> = seen_apps(data)
+        .await
+        .into_iter()
+        .map(|(id, seen)| PhoneApp {
+            icon: icon_picture(app, &id),
+            id,
+            name: seen.name,
+            allowed: seen.allowed,
+        })
+        .collect();
+    list.sort_by_key(|a| a.name.to_lowercase());
+    list
+}
+
+fn icon_picture(app: &AppHandle, app_id: &str) -> Option<String> {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let bytes = std::fs::read(crate::phone_icons::cached(app, app_id)?).ok()?;
+        Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (app, app_id);
+        None
+    }
+}
+
+/// The iPhone apps that have notified here, by name.
+#[tauri::command]
+pub async fn phone_apps(app: AppHandle, data: State<'_, Data>) -> Result<Vec<PhoneApp>, String> {
+    Ok(listed(&app, &data).await)
+}
+
+/// One iPhone app's notifications allowed here, or not.
+#[tauri::command]
+pub async fn phone_app_set_allowed(
+    id: String,
+    allowed: bool,
+    app: AppHandle,
+    data: State<'_, Data>,
+) -> Result<Vec<PhoneApp>, String> {
+    edit_apps(&data, |apps| {
+        apps.get_mut(&id)
+            .map(|seen| seen.allowed = allowed)
+            .is_some()
+    })
+    .await;
+    Ok(listed(&app, &data).await)
 }
 
 /// Pair an iPhone: on Linux, found while its Settings › Bluetooth is open; on Windows, through
