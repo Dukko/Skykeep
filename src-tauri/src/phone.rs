@@ -1,0 +1,588 @@
+//! The iPhone on this computer (crates/quince-phone): its notifications shown as this desktop's
+//! own, as a Mac shows an iPhone's — with the iPhone's own buttons (Answer, Decline, Clear), a
+//! Copy button for a one-time code that also clears it on the iPhone, and taken away here when
+//! they go from the iPhone. Nothing is installed on the iPhone. Off until the person turns it on
+//! (Settings), kept on across restarts.
+//!
+//! Linux (BlueZ, proven on a real iPhone on 16 Dec 2026) and Windows (WinRT, the iPhone paired in
+//! Windows' own Settings). What a notification says and which buttons it has is decided once,
+//! here; only showing it, taking it away and copying a code differ by system (`desk`).
+
+use crate::Data;
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, State};
+
+/// Whether it is on, kept in the library's app state.
+const ENABLED: &str = "settings.phone";
+
+/// What the window shows of the iPhone.
+#[derive(Clone, Serialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneView {
+    /// Built for this system.
+    pub supported: bool,
+    pub enabled: bool,
+    /// noBluetooth · notPaired · pairing · away · connecting · needsSharing · live · recovering
+    pub status: String,
+    pub name: Option<String>,
+    pub battery: Option<u8>,
+    /// While pairing: the code to compare with the iPhone's.
+    pub code: Option<String>,
+    /// Installed as a Snap: Bluetooth is a permission connected once by hand
+    /// (`snap connect skykeep:bluez`), and the window says so where it would say "off".
+    pub snap: bool,
+}
+
+/// A press on an iPhone notification's button, handed over on a command line (Windows: a toast's
+/// button opens `skykeep-alert:phone?k=…&a=…`, which reaches the copy running).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub key: u64,
+    /// pos · neg · copy
+    pub action: String,
+    pub code: Option<String>,
+}
+
+/// A press on an iPhone notification's button, from a command line.
+pub fn asked(args: &[String]) -> Option<Asked> {
+    let prefix = format!("{}:phone?", crate::alerts::SCHEME);
+    args.iter().skip(1).find_map(|a| {
+        let query = a
+            .get(..prefix.len())
+            .filter(|p| p.eq_ignore_ascii_case(&prefix))
+            .and_then(|_| a.get(prefix.len()..))?;
+        let (mut key, mut action, mut code) = (None, None, None);
+        for pair in query.split('&') {
+            match pair.split_once('=') {
+                Some(("k", v)) => key = u64::from_str_radix(v, 16).ok(),
+                Some(("a", v)) if matches!(v, "pos" | "neg" | "copy") => {
+                    action = Some(v.to_string())
+                }
+                Some(("x", v)) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+                    code = Some(v.to_string());
+                }
+                _ => {}
+            }
+        }
+        Some(Asked {
+            key: key?,
+            action: action?,
+            code,
+        })
+    })
+}
+
+/// A press handed over: acted on, as the same press on Linux would be.
+pub fn on_asked(app: &AppHandle, asked: Asked) {
+    #[cfg(any(target_os = "linux", windows))]
+    imp::answer(app, asked.key, &asked.action, asked.code);
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = (app, asked);
+}
+
+#[cfg(any(target_os = "linux", windows))]
+mod imp {
+    use super::{PhoneView, ENABLED};
+    use crate::{words, Data};
+    use quince_phone::{Action, Command, Event, Notification, Status, Update};
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use tauri::{AppHandle, Emitter, Manager};
+    use tokio::sync::mpsc;
+
+    struct Running {
+        commands: mpsc::UnboundedSender<Command>,
+        view: PhoneView,
+        /// How each iPhone notification shown here was shown, to take it away.
+        shown: HashMap<u64, super::desk::Shown>,
+    }
+
+    fn running() -> &'static Mutex<Option<Running>> {
+        static R: OnceLock<Mutex<Option<Running>>> = OnceLock::new();
+        R.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn view() -> PhoneView {
+        let r = running().lock().unwrap_or_else(|e| e.into_inner());
+        let mut v = r.as_ref().map_or_else(
+            || PhoneView {
+                supported: true,
+                ..PhoneView::default()
+            },
+            |r| r.view.clone(),
+        );
+        v.snap = std::env::var_os("SNAP_NAME").is_some();
+        v
+    }
+
+    fn tell(app: &AppHandle) {
+        let _ = app.emit("quince://phone", view());
+    }
+
+    pub fn send(c: Command) {
+        if let Some(r) = running().lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let _ = r.commands.send(c);
+        }
+    }
+
+    /// Started (when on and not already running).
+    pub fn start(app: &AppHandle) {
+        let (ctx, crx) = mpsc::unbounded_channel();
+        let (etx, mut erx) = mpsc::unbounded_channel();
+        {
+            let mut r = running().lock().unwrap_or_else(|e| e.into_inner());
+            if r.is_some() {
+                return;
+            }
+            *r = Some(Running {
+                commands: ctx,
+                view: PhoneView {
+                    supported: true,
+                    enabled: true,
+                    status: "away".into(),
+                    ..PhoneView::default()
+                },
+                shown: HashMap::new(),
+            });
+        }
+        // BlueZ's side runs on the app's runtime. WinRT's futures stay on one thread: Windows'
+        // side gets a thread and a runtime of its own.
+        #[cfg(target_os = "linux")]
+        tauri::async_runtime::spawn(quince_phone::run(crx, etx));
+        #[cfg(windows)]
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(quince_phone::run(crx, etx));
+            }
+        });
+        let events_app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            while let Some(e) = erx.recv().await {
+                if let Event::Update(Update::Posted(n) | Update::Changed(n)) = &e {
+                    if alerted_here(&events_app, &n.app_id).await {
+                        continue;
+                    }
+                }
+                on_event(&events_app, e);
+            }
+        });
+        tell(app);
+    }
+
+    pub fn stop(app: &AppHandle) {
+        let taken = running().lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(r) = taken {
+            let _ = r.commands.send(Command::Stop);
+            for shown in r.shown.values() {
+                super::desk::close(app, shown);
+            }
+        }
+        tell(app);
+    }
+
+    fn take_shown(key: u64) -> Option<super::desk::Shown> {
+        running()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .and_then(|r| r.shown.remove(&key))
+    }
+
+    fn on_event(app: &AppHandle, e: Event) {
+        let mut changed = true;
+        {
+            let mut guard = running().lock().unwrap_or_else(|e| e.into_inner());
+            let Some(r) = guard.as_mut() else { return };
+            match &e {
+                Event::Status(s) => {
+                    r.view.status = status_word(s).into();
+                    if *s != Status::Pairing {
+                        r.view.code = None;
+                    }
+                }
+                Event::Named(name) => r.view.name = Some(name.clone()),
+                Event::Battery(level) => r.view.battery = Some(*level),
+                Event::PairingCode(code) => r.view.code = Some(code.clone()),
+                Event::Update(_) => changed = false,
+            }
+        }
+        match e {
+            Event::Update(Update::Posted(n)) => show(app, &n),
+            Event::Update(Update::Changed(n)) => {
+                if let Some(old) = take_shown(n.key) {
+                    super::desk::close(app, &old);
+                }
+                show(app, &n);
+            }
+            Event::Update(Update::Removed { key }) => {
+                if let Some(old) = take_shown(key) {
+                    super::desk::close(app, &old);
+                }
+            }
+            _ => {}
+        }
+        if changed {
+            tell(app);
+        }
+    }
+
+    fn status_word(s: &Status) -> &'static str {
+        match s {
+            Status::NoBluetooth => "noBluetooth",
+            Status::NotPaired => "notPaired",
+            Status::Pairing => "pairing",
+            Status::Away => "away",
+            Status::Connecting => "connecting",
+            Status::NeedsSharing => "needsSharing",
+            Status::Live => "live",
+            Status::Recovering => "recovering",
+        }
+    }
+
+    /// How an iPhone notification looks here, the same on every system: from its app, its
+    /// title and words, then Copy for a one-time code and the iPhone's own buttons.
+    pub struct Look {
+        pub key: u64,
+        pub app: String,
+        pub summary: String,
+        pub body: String,
+        pub code: Option<String>,
+        /// (pos · neg · copy, label)
+        pub buttons: Vec<(&'static str, String)>,
+        pub call: bool,
+        pub silent: bool,
+    }
+
+    fn look(n: &Notification) -> Look {
+        let app = n.app_name.clone().unwrap_or_else(|| n.app_id.clone());
+        let body = [n.subtitle.as_str(), n.message.as_str()]
+            .iter()
+            .filter(|s| !s.is_empty())
+            .copied()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let summary = if n.title.is_empty() {
+            app.clone()
+        } else {
+            n.title.clone()
+        };
+        let code = quince_phone::one_time_code(&body);
+        let mut buttons = Vec::new();
+        if let Some(c) = code.as_deref() {
+            buttons.push(("copy", words::COPY_CODE.get().replace("{code}", c)));
+        }
+        if let Some(label) = n.positive.clone() {
+            buttons.push(("pos", label));
+        }
+        if let Some(label) = n.negative.clone() {
+            buttons.push(("neg", label));
+        }
+        Look {
+            key: n.key,
+            app,
+            summary,
+            body,
+            code,
+            buttons,
+            call: n.is_call(),
+            silent: n.silent,
+        }
+    }
+
+    fn show(app: &AppHandle, n: &Notification) {
+        let look = look(n);
+        if let Some(shown) = super::desk::show(app, &look) {
+            if let Some(r) = running().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                r.shown.insert(look.key, shown);
+            }
+        }
+    }
+
+    /// A button pressed: the iPhone's own action, or the code copied and then cleared there, as
+    /// a code is done with once it is used.
+    pub fn answer(app: &AppHandle, key: u64, action: &str, code: Option<String>) {
+        match action {
+            "pos" => send(Command::Act {
+                key,
+                action: Action::Positive,
+            }),
+            "neg" => send(Command::Act {
+                key,
+                action: Action::Negative,
+            }),
+            "copy" => {
+                if let Some(code) = code {
+                    super::desk::copy(app, code);
+                }
+                send(Command::Act {
+                    key,
+                    action: Action::Negative,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Skykeep rings this app's alerts itself, from iCloud: its Reminders or Calendar alerts on,
+    /// and that app synced. Its iPhone copy is then left out, as a Mac shows an app's own
+    /// notification and not the iPhone's copy of it; without this, one reminder rang twice.
+    async fn alerted_here(app: &AppHandle, app_id: &str) -> bool {
+        let (setting, service) = match app_id {
+            "com.apple.reminders" => (crate::alerts::REMINDER_ALERTS, "reminders"),
+            "com.apple.mobilecal" => (crate::alerts::EVENT_ALERTS, "calendar"),
+            _ => return false,
+        };
+        let data = app.state::<Data>();
+        let l = data.0.lock().await;
+        crate::alerts::allowed(&l, setting)
+            && l.sync_health().ok().is_some_and(|h| {
+                h.iter()
+                    .any(|s| s.service == service && s.last_synced_at.is_some())
+            })
+    }
+
+    /// On at start when it was on before.
+    pub async fn resume(app: &AppHandle) {
+        let on = {
+            let data = app.state::<Data>();
+            let l = data.0.lock().await;
+            l.state(ENABLED).ok().flatten().as_deref() == Some("1")
+        };
+        if on {
+            start(app);
+        }
+    }
+}
+
+/// Linux: desktop notifications over the session bus (crates/quince-desktop notices.rs), and the
+/// clipboard through GTK.
+#[cfg(target_os = "linux")]
+mod desk {
+    use super::imp::Look;
+    use crate::notices;
+    use tauri::AppHandle;
+
+    /// The notification's id, and the server that gave it.
+    pub type Shown = (u32, String);
+
+    pub fn show(app: &AppHandle, look: &Look) -> Option<Shown> {
+        let actions: Vec<(&str, &str)> =
+            look.buttons.iter().map(|(k, l)| (*k, l.as_str())).collect();
+        let notice = notices::Notice {
+            app_name: &look.app,
+            summary: &look.summary,
+            body: &look.body,
+            icon: "phone",
+            actions,
+            category: look.call.then_some("call.incoming"),
+            desktop_entry: None,
+            sound: if look.silent {
+                notices::Sound::PlayedHere
+            } else {
+                notices::Sound::Default
+            },
+            // A call stays until it is answered or declined, here or on the iPhone.
+            resident: look.call,
+        };
+        let (key, code, app) = (look.key, look.code.clone(), app.clone());
+        let id = notices::show(&notice, move |action| {
+            super::imp::answer(&app, key, action, code);
+        })?;
+        Some((id, notices::server()?))
+    }
+
+    pub fn close(_: &AppHandle, shown: &Shown) {
+        notices::close(shown.0, &shown.1);
+    }
+
+    /// Text on the desktop's clipboard, through GTK on its own thread (Wayland and X11 alike).
+    pub fn copy(app: &AppHandle, text: String) {
+        let _ = app.run_on_main_thread(move || {
+            gtk::Clipboard::get(&gdk::SELECTION_CLIPBOARD).set_text(&text);
+        });
+    }
+}
+
+/// Windows: toasts through Windows' own API, tagged so each is taken back when it goes from the
+/// iPhone; a button opens `skykeep-alert:phone?…`, which reaches the copy running (`asked`).
+#[cfg(windows)]
+mod desk {
+    use super::imp::Look;
+    use tauri::AppHandle;
+    use windows::core::HSTRING;
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+
+    const GROUP: &str = "iphone";
+
+    /// The toast's tag: the notification's key.
+    pub type Shown = String;
+
+    fn attr(s: &str) -> String {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    }
+
+    fn xml(look: &Look) -> String {
+        let scheme = crate::alerts::SCHEME;
+        let mut actions = String::new();
+        for (action, label) in &look.buttons {
+            let code = match (*action, look.code.as_deref()) {
+                ("copy", Some(c)) => format!("&amp;x={c}"),
+                _ => String::new(),
+            };
+            actions.push_str(&format!(
+                r#"<action content="{}" activationType="protocol" arguments="{scheme}:phone?k={:x}&amp;a={action}{code}"/>"#,
+                attr(label),
+                look.key
+            ));
+        }
+        format!(
+            r#"<toast{}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text><text placement="attribution">{}</text></binding></visual>{}<actions>{actions}</actions></toast>"#,
+            if look.call {
+                r#" scenario="incomingCall""#
+            } else {
+                ""
+            },
+            attr(&look.summary),
+            attr(&look.body),
+            attr(&look.app),
+            if look.silent {
+                r#"<audio silent="true"/>"#
+            } else {
+                ""
+            },
+        )
+    }
+
+    pub fn show(app: &AppHandle, look: &Look) -> Option<Shown> {
+        let id = crate::taskbar::own_id(&app.config().identifier);
+        let tag = format!("{:x}", look.key);
+        let shown = (|| -> windows::core::Result<()> {
+            let doc = XmlDocument::new()?;
+            doc.LoadXml(&HSTRING::from(xml(look)))?;
+            let toast = ToastNotification::CreateToastNotification(&doc)?;
+            toast.SetTag(&HSTRING::from(tag.as_str()))?;
+            toast.SetGroup(&HSTRING::from(GROUP))?;
+            ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(id))?.Show(&toast)
+        })();
+        shown.ok().map(|()| tag)
+    }
+
+    pub fn close(app: &AppHandle, tag: &Shown) {
+        let id = crate::taskbar::own_id(&app.config().identifier);
+        if let Ok(history) = ToastNotificationManager::History() {
+            let _ = history.RemoveGroupedTagWithId(
+                &HSTRING::from(tag.as_str()),
+                &HSTRING::from(GROUP),
+                &HSTRING::from(id),
+            );
+        }
+    }
+
+    /// Text on the clipboard (Unicode text), held open for a moment while another app has it.
+    pub fn copy(_: &AppHandle, text: String) {
+        use windows::Win32::Foundation::{GlobalFree, HANDLE};
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        use windows::Win32::System::Ole::CF_UNICODETEXT;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = wide.len() * 2;
+        // SAFETY: the clipboard calls in their documented order (open, empty, set, close) on this
+        // thread; the block is allocated `bytes` long, locked before the copy, unlocked after,
+        // and freed here only when the clipboard didn't take it.
+        unsafe {
+            let mut opened = false;
+            for _ in 0..10 {
+                if OpenClipboard(None).is_ok() {
+                    opened = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !opened {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+                let at = GlobalLock(mem).cast::<u16>();
+                if at.is_null() {
+                    let _ = GlobalFree(Some(mem));
+                } else {
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), at, wide.len());
+                    let _ = GlobalUnlock(mem);
+                    if SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(mem.0))).is_err() {
+                        let _ = GlobalFree(Some(mem));
+                    }
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// Turned on at start when the person had it on.
+pub fn resume(app: &AppHandle) {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { imp::resume(&app).await });
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    let _ = app;
+}
+
+#[tauri::command]
+pub fn phone_view() -> PhoneView {
+    #[cfg(any(target_os = "linux", windows))]
+    return imp::view();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    PhoneView::default()
+}
+
+/// On or off, kept across restarts.
+#[tauri::command]
+pub async fn phone_set_enabled(
+    on: bool,
+    app: AppHandle,
+    data: State<'_, Data>,
+) -> Result<PhoneView, String> {
+    {
+        let mut l = data.0.lock().await;
+        l.set_state(ENABLED, if on { "1" } else { "0" })
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        if on {
+            imp::start(&app);
+        } else {
+            imp::stop(&app);
+        }
+    }
+    let _ = app.emit("quince://phone", phone_view());
+    Ok(phone_view())
+}
+
+/// Pair an iPhone: on Linux, found while its Settings › Bluetooth is open; on Windows, through
+/// Windows' own Bluetooth settings, opened for it.
+#[tauri::command]
+pub fn phone_pair() {
+    #[cfg(any(target_os = "linux", windows))]
+    imp::send(quince_phone::Command::Pair);
+}
+
+#[tauri::command]
+pub fn phone_cancel_pair() {
+    #[cfg(any(target_os = "linux", windows))]
+    imp::send(quince_phone::Command::CancelPair);
+}

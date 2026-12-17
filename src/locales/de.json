@@ -2494,5 +2494,26 @@
       "removed": "Diese Verbindung wurde entfernt.",
       "partly": "Teilweise widerrufen. {reason}"
     }
+  },
+  "phone": {
+    "title": "iPhone",
+    "subtitle": "Die Mitteilungen deines iPhone auf diesem Computer über Bluetooth, ohne etwas auf dem iPhone zu installieren.",
+    "show": "iPhone-Mitteilungen anzeigen",
+    "pair": "iPhone koppeln …",
+    "cancel": "Abbrechen",
+    "unsupported": "Kommt bald auf dieses System.",
+    "code": "Prüfe, ob dein iPhone {code} zeigt, und tippe dann auf dem iPhone auf „Koppeln“.",
+    "status": {
+      "noBluetooth": "Bluetooth ist aus oder dieser Computer hat keines.",
+      "notPaired": "Noch kein iPhone gekoppelt.",
+      "pairing": "Öffne auf deinem iPhone Einstellungen › Bluetooth und lass es offen.",
+      "away": "Nicht in der Nähe. Mitteilungen kommen wieder, sobald es in Reichweite ist.",
+      "connecting": "Verbinden …",
+      "needsSharing": "Öffne auf deinem iPhone Einstellungen › Bluetooth, tippe auf ⓘ neben diesem Computer und aktiviere „Systemmitteilungen teilen“.",
+      "live": "Mitteilungen kommen an",
+      "recovering": "Bluetooth wird zurückgesetzt …",
+      "pairingWindows": "Wähle in den geöffneten Bluetooth-Einstellungen „Gerät hinzufügen“ › Bluetooth und dann dein iPhone, während dort Einstellungen › Bluetooth offen ist. Bestätige den Code auf beiden."
+    },
+    "snapConnect": "Skykeep aus dem Snap Store braucht die Erlaubnis, Bluetooth zu nutzen. Führe dies einmal im Terminal aus und schalte dies dann wieder ein:"
   }
 }
