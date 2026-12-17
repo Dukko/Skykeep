@@ -100,6 +100,9 @@ mod imp {
     use tauri::{AppHandle, Emitter, Manager};
     use tokio::sync::mpsc;
 
+    /// How long a new app's first notification waits for the app's icon.
+    const ICON_WAIT: std::time::Duration = std::time::Duration::from_millis(1500);
+
     struct Running {
         commands: mpsc::UnboundedSender<Command>,
         view: PhoneView,
@@ -175,6 +178,14 @@ mod imp {
                     if alerted_here(&events_app, &n.app_id).await {
                         continue;
                     }
+                    // A new app's first notification waits a moment for its icon; from then on
+                    // it is here at once. One that takes longer is shown without, and the
+                    // fetch carries on for the next.
+                    let (icon_app, app_id) = (events_app.clone(), n.app_id.clone());
+                    let fetch = tauri::async_runtime::spawn(async move {
+                        crate::phone_icons::ensure(&icon_app, &app_id).await;
+                    });
+                    let _ = tokio::time::timeout(ICON_WAIT, fetch).await;
                 }
                 on_event(&events_app, e);
             }
@@ -190,7 +201,7 @@ mod imp {
                 super::desk::close(app, shown);
             }
             #[cfg(target_os = "linux")]
-            crate::phone_media::show(Default::default());
+            crate::phone_media::show(app, Default::default());
         }
         tell(app);
     }
@@ -241,7 +252,7 @@ mod imp {
             // What the iPhone plays, on the desktop's own media controls.
             #[cfg(target_os = "linux")]
             Event::Media(playing) => {
-                crate::phone_media::show(playing);
+                crate::phone_media::show(app, playing);
             }
             _ => {}
         }
@@ -275,9 +286,11 @@ mod imp {
         pub buttons: Vec<(&'static str, String)>,
         pub call: bool,
         pub silent: bool,
+        /// The app's own icon, from the App Store (phone_icons.rs), once fetched.
+        pub icon: Option<std::path::PathBuf>,
     }
 
-    fn look(n: &Notification) -> Look {
+    fn look(app_handle: &AppHandle, n: &Notification) -> Look {
         let app = n.app_name.clone().unwrap_or_else(|| n.app_id.clone());
         let body = [n.subtitle.as_str(), n.message.as_str()]
             .iter()
@@ -310,11 +323,12 @@ mod imp {
             buttons,
             call: n.is_call(),
             silent: n.silent,
+            icon: crate::phone_icons::cached(app_handle, &n.app_id),
         }
     }
 
     fn show(app: &AppHandle, n: &Notification) {
-        let look = look(n);
+        let look = look(app, n);
         if let Some(shown) = super::desk::show(app, &look) {
             if let Some(r) = running().lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
                 r.shown.insert(look.key, shown);
@@ -396,7 +410,11 @@ mod desk {
             app_name: &look.app,
             summary: &look.summary,
             body: &look.body,
-            icon: "phone",
+            icon: look
+                .icon
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+                .unwrap_or("phone"),
             actions,
             category: look.call.then_some("call.incoming"),
             desktop_entry: None,
@@ -407,9 +425,19 @@ mod desk {
             },
             // A call stays until it is answered or declined, here or on the iPhone.
             resident: look.call,
+            // Dismissed here, it is dismissed on the iPhone too — a call's excepted, as closing
+            // its notice must never decline the call.
+            hears_dismissal: !look.call && look.buttons.iter().any(|(k, _)| *k == "neg"),
         };
         let (key, code, app) = (look.key, look.code.clone(), app.clone());
+        // Dismissing is the iPhone's own Clear: only for a notification that has one.
+        let clears = look.buttons.iter().any(|(k, _)| *k == "neg");
         let id = notices::show(&notice, move |action| {
+            let action = match action {
+                notices::DISMISSED if clears => "neg",
+                notices::DISMISSED => return,
+                other => other,
+            };
             super::imp::answer(&app, key, action, code);
         })?;
         Some((id, notices::server()?))
@@ -464,7 +492,7 @@ mod desk {
             ));
         }
         format!(
-            r#"<toast{}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text><text placement="attribution">{}</text></binding></visual>{}<actions>{actions}</actions></toast>"#,
+            r#"<toast{}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text><text placement="attribution">{}</text>{}</binding></visual>{}<actions>{actions}</actions></toast>"#,
             if look.call {
                 r#" scenario="incomingCall""#
             } else {
@@ -473,6 +501,15 @@ mod desk {
             attr(&look.summary),
             attr(&look.body),
             attr(&look.app),
+            // The app's own icon in the toast's corner, where an app's logo goes.
+            look.icon
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+                .map(|p| format!(
+                    r#"<image placement="appLogoOverride" src="file:///{}"/>"#,
+                    attr(&p.replace('\\', "/"))
+                ))
+                .unwrap_or_default(),
             if look.silent {
                 r#"<audio silent="true"/>"#
             } else {
