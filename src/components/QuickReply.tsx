@@ -25,6 +25,13 @@ const REASONS: Record<string, Key> = {
   unsupported: "reply.unsupported",
 };
 
+/** A failed reply's reason in the window's words: a known one as itself, else Apple's own. */
+function reasonWords(why: string, t: ReturnType<typeof useI18n>["t"]): string {
+  const known = REASONS[why];
+  if (known) return t(known);
+  return t("reply.failed", { why });
+}
+
 export function QuickReply({ initial }: { initial: string }) {
   const { t } = useI18n();
   const [key, setKey] = useState(initial);
@@ -33,6 +40,17 @@ export function QuickReply({ initial }: { initial: string }) {
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const field = useRef<HTMLTextAreaElement | null>(null);
+  // While a reply is on its way, the window stays on its message: another Reply press waits
+  // here and is shown once this one is done, and a second Enter never sends twice.
+  const inFlight = useRef(false);
+  const waiting = useRef<string | null>(null);
+  const answer = (next: string) => {
+    setView(null);
+    setKey(next);
+    setText("");
+    setError(null);
+    requestAnimationFrame(() => field.current?.focus());
+  };
 
   useEffect(() => {
     let live = true;
@@ -53,10 +71,8 @@ export function QuickReply({ initial }: { initial: string }) {
   // Asked again for another message while open: that one, with a fresh field.
   useEffect(() => {
     const stop = listenHere<string>("quince://phone-reply", (e) => {
-      setKey(e.payload);
-      setText("");
-      setSending(false);
-      requestAnimationFrame(() => field.current?.focus());
+      if (inFlight.current) waiting.current = e.payload;
+      else answer(e.payload);
     });
     return () => {
       void stop.then((unlisten) => unlisten()).catch(() => {});
@@ -72,17 +88,31 @@ export function QuickReply({ initial }: { initial: string }) {
 
   async function send() {
     const body = text.trim();
-    if (!body || sending || !view) return;
+    if (!body || inFlight.current || !view) return;
+    inFlight.current = true;
     setSending(true);
     setError(null);
-    try {
-      await phoneApi.replySend(key, body);
-      close();
-    } catch (e) {
-      const why = String(e);
-      setError(REASONS[why] ? t(REASONS[why]) : t("reply.failed", { why }));
+    // A promise's two ends rather than try/finally: the React compiler takes no finally.
+    const done = () => {
+      inFlight.current = false;
       setSending(false);
-    }
+    };
+    await phoneApi.replySend(key, body).then(
+      () => {
+        done();
+        const next = waiting.current;
+        waiting.current = null;
+        if (next) answer(next);
+        else close();
+      },
+      (e: unknown) => {
+        done();
+        setError(reasonWords(String(e), t));
+        // The failed reply stays, with why, to fix or send again; a message asked for meanwhile
+        // waits until this one has gone.
+        requestAnimationFrame(() => field.current?.focus());
+      },
+    );
   }
 
   const initials = (view?.from ?? "")
